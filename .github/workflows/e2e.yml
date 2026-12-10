@@ -33,23 +33,23 @@ jobs:
         run: |
           set -euo pipefail
           oldest="$(git log --first-parent --since="25 hours ago" --format=%H | tail -n 1)"
-          if [ -n "$oldest" ] && [ -n "$(git diff --name-only "${oldest}^1"..HEAD -- . \
-            ':(exclude)AGENTS.md' \
-            ':(exclude)CLAUDE.md' \
-            ':(exclude).claude/' \
-            ':(exclude).mcp.json' \
-            ':(exclude).github/workflows/guides.yml' \
-            ':(exclude).github/workflows/cc-notes.yml')" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=false" >> "$GITHUB_OUTPUT"
+          changed=""
+          if [ -n "$oldest" ]; then
+            changed="$(git diff --name-only "${oldest}^1"..HEAD -- . \
+              ':(exclude)AGENTS.md' \
+              ':(exclude)CLAUDE.md' \
+              ':(exclude).claude/' \
+              ':(exclude).mcp.json' \
+              ':(exclude).github/workflows/guides.yml' \
+              ':(exclude).github/workflows/cc-notes.yml')"
           fi
+          echo "run=$([ -n "$changed" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
   rust-e2e:
     name: rust e2e (MinIO + daemon BGE + GLiNER)
     needs: changed
     if: >-
-      ${{ !cancelled() && (needs.changed.outputs.run == 'true'
+      ${{ !cancelled() && (needs.changed.outputs.run == 'true' || needs.changed.result == 'failure'
       || github.event_name == 'workflow_dispatch'
       || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'e2e')
       && (github.event.action != 'labeled' || github.event.label.name == 'e2e'))) }}
@@ -101,7 +101,7 @@ jobs:
     name: python model e2e (BGE-backed pytest)
     needs: changed
     if: >-
-      ${{ !cancelled() && (needs.changed.outputs.run == 'true'
+      ${{ !cancelled() && (needs.changed.outputs.run == 'true' || needs.changed.result == 'failure'
       || github.event_name == 'workflow_dispatch'
       || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'e2e')
       && (github.event.action != 'labeled' || github.event.label.name == 'e2e'))) }}
