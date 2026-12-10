@@ -46,6 +46,10 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      # cargo test/clippy compile pyo3 in non-extension-module mode, so they link a
+      # real interpreter (>= the crate's abi3-py39 floor). uv provides 3.13;
+      # activate-environment puts it on PATH and exports VIRTUAL_ENV so pyo3's build
+      # script selects it.
       - uses: astral-sh/setup-uv@v8.2.0
         with:
           python-version: "3.13"
@@ -59,14 +63,20 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: cargo fmt --all --check
 
+      # --all-features pulls in the ONNX backends (local-embed + gliner); their shared
+      # ort 2.0 build script downloads a prebuilt ONNX Runtime, which the hosted
+      # runner's network allows. --all-targets lints the tests and the daemon bin too.
       - name: cargo clippy (all features, warnings as errors)
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: cargo clippy --all-targets --all-features -- -D warnings
 
+      # Default features: 98 pass, 5 ignored (live Voyage/turbopuffer, MinIO, BGE).
       - name: cargo test (default features)
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: cargo test
 
+      # All features: 100 pass, 6 ignored. The ignored tests need live keys, Docker, or
+      # model downloads; they stay ignored here, so only the offline tests run.
       - name: cargo test (all features)
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: cargo test --all-features
@@ -81,11 +91,16 @@ jobs:
         if: ${{ !cancelled() && steps.maturin.outcome == 'success' }}
         run: python -c "import semisweet"
 
+      # maturin installs only the extension; the PEP 735 `test` group (pytest,
+      # pytest-asyncio, pydantic) must be installed explicitly, or the next step is
+      # `pytest: command not found` (and the pydantic-backed tests fail to import).
       - id: test-deps
         name: install test deps
         if: ${{ !cancelled() && steps.import-smoke.outcome == 'success' }}
         run: uv pip install --group test
 
+      # The construction/validation cases run; the BGE-backed roundtrip cases self-skip
+      # via @needs_model (no model on disk here). Deterministic, no network at test time.
       - name: pytest (offline; model-backed tests self-skip)
         if: ${{ !cancelled() && steps.test-deps.outcome == 'success' }}
         run: pytest tests/ -v

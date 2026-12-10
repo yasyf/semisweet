@@ -83,14 +83,24 @@ jobs:
           path: .hf_home
           key: gliner-small-v2.1-v1
 
+      # The object_s3 e2e starts its own MinIO container through testcontainers
+      # (SyncRunner) on the Docker daemon preinstalled on ubuntu-latest, so no
+      # services: block is needed — the test reads the dynamically-mapped port. Scope
+      # to the single ignored MinIO test so the live Voyage/turbopuffer ignored tests
+      # (no keys here) are never run.
       - name: cargo test (MinIO object store roundtrip)
         if: ${{ !cancelled() && steps.rust-cache.outcome == 'success' }}
         run: cargo test --features s3 --lib round_trips_objects_against_minio -- --ignored
 
+      # daemon_serving spawns the real semisweet-daemon (built with local-embed) and
+      # drives it through the public ClientStub. The test points SEMISWEET_MODEL_CACHE
+      # at .fastembed_cache itself, so the cached/downloaded BGE is reused.
       - name: cargo test (daemon serving roundtrip)
         if: ${{ !cancelled() && steps.bge-cache.outcome == 'success' }}
         run: cargo test --features local-embed --test daemon_serving -- --ignored
 
+      # GlinerEntities auto-downloads onnx/model.onnx + tokenizer.json from the Hub on
+      # first construction (no env paths). HF_HOME gives hf-hub a writable, cached home.
       - name: cargo test (GLiNER auto-download + extract)
         if: ${{ !cancelled() && steps.gliner-cache.outcome == 'success' }}
         run: cargo test --features gliner --lib extract_fast_is_subset_of_full_end_to_end -- --ignored
@@ -120,23 +130,31 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # tests/test_python_api.py hardcodes this path; @needs_model skips when it is
+      # absent. Cache it so a warm run never re-downloads BGE.
       - name: cache BGE model
         uses: actions/cache@v5
         with:
           path: .fastembed_cache
           key: bge-small-en-v1.5-v1
 
+      # Pre-download BGE through the exact fastembed code path, into the path the
+      # tests check, so @needs_model lets the roundtrip tests run instead of skipping.
       - name: pre-download BGE into .fastembed_cache
         run: cargo test --features local-embed --lib embeds_unit_norm_and_deterministic -- --ignored
         env:
           SEMISWEET_MODEL_CACHE: ${{ github.workspace }}/.fastembed_cache
 
+      # local-embed is already a default feature, but naming it keeps this job explicit
+      # about the in-process daemon (semisweet._run_daemon) carrying the BGE backend.
       - name: build + install semisweet (local-embed) into the venv
         run: uvx maturin develop --uv --features local-embed
 
       - name: install test deps
         run: uv pip install --group test
 
+      # Full suite: BGE-backed roundtrip + the offline cases. The fixture monkeypatches
+      # SEMISWEET_MODEL_CACHE to .fastembed_cache; HF_HOME gives hf-hub a writable home.
       - name: pytest (full; BGE-backed roundtrip + offline)
         run: pytest tests/ -v
         env:
