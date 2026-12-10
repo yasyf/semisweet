@@ -1,0 +1,162 @@
+name: E2E
+
+on:
+  schedule:
+    - cron: "23 10 * * *"
+  workflow_dispatch:
+  pull_request:
+    types: [labeled, synchronize]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'e2e' && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  changed:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-slim
+    timeout-minutes: 3
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - id: check
+        run: |
+          set -euo pipefail
+          oldest="$(git log --first-parent --since="25 hours ago" --format=%H | tail -n 1)"
+          changed=""
+          if [ -n "$oldest" ]; then
+            changed="$(git diff --name-only "${oldest}^1"..HEAD -- . \
+              ':(exclude)AGENTS.md' \
+              ':(exclude)CLAUDE.md' \
+              ':(exclude).claude/' \
+              ':(exclude).mcp.json' \
+              ':(exclude).github/workflows/guides.yml' \
+              ':(exclude).github/workflows/cc-notes.yml')"
+          fi
+          echo "run=$([ -n "$changed" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+  rust-e2e:
+    name: rust e2e (MinIO + daemon BGE + GLiNER)
+    needs: changed
+    if: >-
+      ${{ !cancelled() && (needs.changed.outputs.run == 'true' || needs.changed.result == 'failure'
+      || github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'e2e')
+      && (github.event.action != 'labeled' || github.event.label.name == 'e2e'))) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@1.90.0
+
+      - uses: astral-sh/setup-uv@v8.2.0
+        with:
+          python-version: "3.13"
+          activate-environment: true
+          enable-cache: false
+
+      - id: rust-cache
+        uses: Swatinem/rust-cache@v2
+
+      - id: bge-cache
+        name: cache BGE model
+        uses: actions/cache@v5
+        with:
+          path: .fastembed_cache
+          key: bge-small-en-v1.5-v1
+
+      - id: gliner-cache
+        name: cache GLiNER model
+        uses: actions/cache@v5
+        with:
+          path: .hf_home
+          key: gliner-small-v2.1-v1
+
+      # The object_s3 e2e starts its own MinIO container through testcontainers
+      # (SyncRunner) on the Docker daemon preinstalled on ubuntu-latest, so no
+      # services: block is needed — the test reads the dynamically-mapped port. Scope
+      # to the single ignored MinIO test so the live Voyage/turbopuffer ignored tests
+      # (no keys here) are never run.
+      - name: cargo test (MinIO object store roundtrip)
+        if: ${{ !cancelled() && steps.rust-cache.outcome == 'success' }}
+        run: cargo test --features s3 --lib round_trips_objects_against_minio -- --ignored
+
+      # daemon_serving spawns the real semisweet-daemon (built with local-embed) and
+      # drives it through the public ClientStub. The test points SEMISWEET_MODEL_CACHE
+      # at .fastembed_cache itself, so the cached/downloaded BGE is reused.
+      - name: cargo test (daemon serving roundtrip)
+        if: ${{ !cancelled() && steps.bge-cache.outcome == 'success' }}
+        run: cargo test --features local-embed --test daemon_serving -- --ignored
+
+      # GlinerEntities auto-downloads onnx/model.onnx + tokenizer.json from the Hub on
+      # first construction (no env paths). HF_HOME gives hf-hub a writable, cached home.
+      - name: cargo test (GLiNER auto-download + extract)
+        if: ${{ !cancelled() && steps.gliner-cache.outcome == 'success' }}
+        run: cargo test --features gliner --lib extract_fast_is_subset_of_full_end_to_end -- --ignored
+        env:
+          HF_HOME: ${{ github.workspace }}/.hf_home
+
+  python-model-e2e:
+    name: python model e2e (BGE-backed pytest)
+    needs: changed
+    if: >-
+      ${{ !cancelled() && (needs.changed.outputs.run == 'true' || needs.changed.result == 'failure'
+      || github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'e2e')
+      && (github.event.action != 'labeled' || github.event.label.name == 'e2e'))) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@1.90.0
+
+      - uses: astral-sh/setup-uv@v8.2.0
+        with:
+          python-version: "3.13"
+          activate-environment: true
+          enable-cache: false
+
+      - uses: Swatinem/rust-cache@v2
+
+      # tests/test_python_api.py hardcodes this path; @needs_model skips when it is
+      # absent. Cache it so a warm run never re-downloads BGE.
+      - name: cache BGE model
+        uses: actions/cache@v5
+        with:
+          path: .fastembed_cache
+          key: bge-small-en-v1.5-v1
+
+      # Pre-download BGE through the exact fastembed code path, into the path the
+      # tests check, so @needs_model lets the roundtrip tests run instead of skipping.
+      - name: pre-download BGE into .fastembed_cache
+        run: cargo test --features local-embed --lib embeds_unit_norm_and_deterministic -- --ignored
+        env:
+          SEMISWEET_MODEL_CACHE: ${{ github.workspace }}/.fastembed_cache
+
+      # local-embed is already a default feature, but naming it keeps this job explicit
+      # about the in-process daemon (semisweet._run_daemon) carrying the BGE backend.
+      - name: build + install semisweet (local-embed) into the venv
+        run: uvx maturin develop --uv --features local-embed
+
+      - name: install test deps
+        run: uv pip install --group test
+
+      # Full suite: BGE-backed roundtrip + the offline cases. The fixture monkeypatches
+      # SEMISWEET_MODEL_CACHE to .fastembed_cache; HF_HOME gives hf-hub a writable home.
+      - name: pytest (full; BGE-backed roundtrip + offline)
+        run: pytest tests/ -v
+        env:
+          SEMISWEET_MODEL_CACHE: ${{ github.workspace }}/.fastembed_cache
+          HF_HOME: ${{ github.workspace }}/.hf_home
